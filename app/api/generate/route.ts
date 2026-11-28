@@ -89,6 +89,16 @@ export async function POST(req: NextRequest) {
       ],
     });
 
+    console.info(
+      '[API] Generate result',
+      JSON.stringify({
+        model: message.model,
+        stop_reason: message.stop_reason,
+        usage: message.usage,
+        content_types: message.content.map((block) => block.type),
+      })
+    );
+
     const textBlock = message.content.find((block) => block.type === 'text');
     if (!textBlock || textBlock.type !== 'text') {
       throw new Error('No text response from API');
