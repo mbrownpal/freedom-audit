@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
 
+// Sonnet 5.5 thinks by default, and thinking tokens count against max_tokens.
+// 32k leaves room for that thinking plus a 2,000–2,500 word report.
+// The SDK requires streaming once max_tokens implies a request longer than 10 minutes
+// (about 21,333 tokens at the 128k output ceiling).
+const REPORT_MAX_TOKENS = 32000;
+const SDK_NONSTREAMING_TOKEN_LIMIT = 21333;
+
 // Increase function timeout for long-running LLM calls
 export const maxDuration = 300; // seconds (Pro plan supports up to 300)
 
@@ -62,6 +69,30 @@ CRITICAL INSTRUCTIONS:
 - Total word count between 2000 and 2500 words.
 - Return ONLY the JSON object.`;
 
+async function createReportMessage(
+  anthropic: Anthropic,
+  userContent: string,
+): Promise<Anthropic.Message> {
+  const params = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: REPORT_MAX_TOKENS,
+    system: SYSTEM_PROMPT,
+    messages: [
+      {
+        role: 'user' as const,
+        content: userContent,
+      },
+    ],
+  };
+
+  if (REPORT_MAX_TOKENS > SDK_NONSTREAMING_TOKEN_LIMIT) {
+    const stream = anthropic.messages.stream(params);
+    return stream.finalMessage();
+  }
+
+  return anthropic.messages.create(params);
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { clientName, answers } = await req.json();
@@ -77,37 +108,34 @@ export async function POST(req: NextRequest) {
       apiKey: process.env.ANTHROPIC_API_KEY,
     });
 
-    const message = await anthropic.messages.create({
-      model: 'claude-sonnet-5-5',
-      max_tokens: 16000,
-      system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: `Here are the assessment answers. Generate the Freedom Audit report.\n\n${JSON.stringify({ clientName, answers })}`,
-        },
-      ],
-    });
+    const reportStarted = Date.now();
+    const message = await createReportMessage(
+      anthropic,
+      `Here are the assessment answers. Generate the Freedom Audit report.\n\n${JSON.stringify({ clientName, answers })}`,
+    );
+    const reportDurationMs = Date.now() - reportStarted;
 
     console.info(
-      '[API] Generate result',
-      JSON.stringify({
-        model: message.model,
-        stop_reason: message.stop_reason,
-        usage: message.usage,
-        content_types: message.content.map((block) => block.type),
-      })
+      `[API] Generate result model=${message.model} stop_reason=${message.stop_reason} duration_ms=${reportDurationMs} max_tokens=${REPORT_MAX_TOKENS} usage=${JSON.stringify(message.usage)}`,
     );
 
-    const textBlock = message.content.find((block) => block.type === 'text');
-    if (!textBlock || textBlock.type !== 'text') {
-      throw new Error('No text response from API');
+    if (message.stop_reason === 'max_tokens') {
+      throw new Error(
+        `Report truncated at max_tokens ${REPORT_MAX_TOKENS} after ${reportDurationMs}ms`,
+      );
     }
 
-    const reportText = textBlock.text
+    const reportText = message.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
       .replace(/```json\n?/g, '')
       .replace(/```\n?/g, '')
       .trim();
+
+    if (!reportText) {
+      throw new Error('No text response from API');
+    }
 
     const report = JSON.parse(reportText);
 
